@@ -17,3 +17,4 @@ tauri-plugin-dialog = "2.0.0"
 hound = "3.5.1"
 cpal = "0.16.0"
 serde = { version = "1.0.228", features = ["derive"] }
+flacenc = "0.5.1"

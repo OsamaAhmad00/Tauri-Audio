@@ -10,6 +10,38 @@ const elementPause = document.getElementById("action-pause") as HTMLButtonElemen
 const elementDisplay = document.getElementById("target-display") as HTMLInputElement;
 const elementState = document.getElementById("display-state") as HTMLSpanElement;
 const elementRoot = document.getElementById("component-root") as HTMLDivElement;
+const elementDevicePicker = document.getElementById("device-picker") as HTMLSelectElement;
+
+interface AudioDevicesResponse {
+  devices: string[];
+  default_device: string | null;
+}
+
+async function initDeviceList() {
+  try {
+    const response: AudioDevicesResponse = await invoke("get_audio_devices");
+    elementDevicePicker.innerHTML = "";
+
+    if (response.devices.length === 0) {
+      elementDevicePicker.innerHTML = '<option value="">No devices discovered</option>';
+      return;
+    }
+
+    response.devices.forEach((deviceName) => {
+      const option = document.createElement("option");
+      option.value = deviceName;
+      option.textContent = deviceName;
+
+      if (response.default_device && deviceName === response.default_device) {
+        option.selected = true;
+      }
+
+      elementDevicePicker.appendChild(option);
+    });
+  } catch (err) {
+    elementDevicePicker.innerHTML = `<option value="">Failed to list inputs: ${err}</option>`;
+  }
+}
 
 elementBrowse.addEventListener("click", async () => {
   try {
@@ -59,16 +91,26 @@ elementTrigger.addEventListener("click", async () => {
       return;
     }
 
+    const selectedDevice = elementDevicePicker.value;
+    if (!selectedDevice) {
+      alert("Please select a valid audio source input device first!");
+      return;
+    }
+
     try {
-      await invoke("start_recording", { exportPath: fileTargetUri });
+      await invoke("start_recording", {
+        exportPath: fileTargetUri,
+        deviceName: selectedDevice
+      });
 
       liveCapture = true;
       elementTrigger.textContent = "Stop / Export";
       elementTrigger.className = "btn-action state-active";
-      elementPause.style.display = "block"; // Make pause button visible
+      elementPause.style.display = "block";
       elementPause.textContent = "Pause";
       elementPause.classList.remove("state-paused");
 
+      elementDevicePicker.disabled = true;
       elementState.textContent = "CAPTURING AUDIO STREAM";
       elementRoot.classList.add("recording");
     } catch (err) {
@@ -81,8 +123,9 @@ elementTrigger.addEventListener("click", async () => {
       liveCapture = false;
       elementTrigger.textContent = "Start Capture";
       elementTrigger.className = "btn-action state-idle";
-      elementPause.style.display = "none"; // Hide pause button on end
+      elementPause.style.display = "none";
 
+      elementDevicePicker.disabled = false;
       elementState.textContent = "FILE EXPORTED SUCCESSFULLY";
       elementRoot.classList.remove("recording", "paused");
     } catch (err) {
@@ -90,3 +133,5 @@ elementTrigger.addEventListener("click", async () => {
     }
   }
 });
+
+initDeviceList();

@@ -3434,6 +3434,7 @@ version = "0.1.0"
 dependencies = [
  "cpal",
  "hound",
+ "serde",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",

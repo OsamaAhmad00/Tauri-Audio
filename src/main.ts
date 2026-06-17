@@ -1,20 +1,33 @@
 import { invoke } from '@tauri-apps/api/core';
-import { save } from '@tauri-apps/plugin-dialog';
+import { save, open } from '@tauri-apps/plugin-dialog';
+
+// ── Tabs ──────────────────────────────────────────────────
+
+document.querySelectorAll('.tab-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+    document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
+    btn.classList.add('active');
+    document.getElementById(`tab-${(btn as HTMLElement).dataset.tab}`)!.classList.add('active');
+  });
+});
+
+// ── Recorder ──────────────────────────────────────────────
 
 let liveCapture: boolean = false;
 let fileTargetUri: string = "";
 let sizePollInterval: ReturnType<typeof setInterval> | null = null;
 
-const elementTrigger = document.getElementById("action-trigger") as HTMLButtonElement;
-const elementBrowse = document.getElementById("action-browse") as HTMLButtonElement;
-const elementPause = document.getElementById("action-pause") as HTMLButtonElement;
-const elementDisplay = document.getElementById("target-display") as HTMLInputElement;
-const elementState = document.getElementById("display-state") as HTMLSpanElement;
-const elementRoot = document.getElementById("component-root") as HTMLDivElement;
-const elementDevicePicker = document.getElementById("device-picker") as HTMLSelectElement;
-const elementCodecPicker = document.getElementById("codec-picker") as HTMLSelectElement;
-const elementFileSize = document.getElementById("file-size") as HTMLSpanElement;
-const elementRawSize = document.getElementById("raw-size") as HTMLSpanElement;
+const elTrigger = document.getElementById("action-trigger") as HTMLButtonElement;
+const elBrowse = document.getElementById("action-browse") as HTMLButtonElement;
+const elPause = document.getElementById("action-pause") as HTMLButtonElement;
+const elDisplay = document.getElementById("target-display") as HTMLInputElement;
+const elState = document.getElementById("display-state") as HTMLSpanElement;
+const elRoot = document.getElementById("component-root") as HTMLDivElement;
+const elDevPick = document.getElementById("device-picker") as HTMLSelectElement;
+const elCodecPick = document.getElementById("codec-picker") as HTMLSelectElement;
+const elFileSize = document.getElementById("file-size") as HTMLSpanElement;
+const elRawSize = document.getElementById("raw-size") as HTMLSpanElement;
 
 interface AudioDevicesResponse {
   devices: string[];
@@ -35,8 +48,6 @@ function formatBytes(bytes: number): string {
   return `${val.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
 }
 
-function getCodec(): string { return elementCodecPicker.value; }
-
 function codecExt(c: string): { ext: string; label: string } {
   switch (c) {
     case "wav":  return { ext: "wav", label: "Waveform Audio File" };
@@ -47,37 +58,31 @@ function codecExt(c: string): { ext: string; label: string } {
 
 async function initDeviceList() {
   try {
-    const response: AudioDevicesResponse = await invoke("get_audio_devices");
-    elementDevicePicker.innerHTML = "";
-
-    if (response.devices.length === 0) {
-      elementDevicePicker.innerHTML = '<option value="">No devices discovered</option>';
+    const r: AudioDevicesResponse = await invoke("get_audio_devices");
+    elDevPick.innerHTML = "";
+    if (r.devices.length === 0) {
+      elDevPick.innerHTML = '<option value="">No devices discovered</option>';
       return;
     }
-
-    response.devices.forEach((deviceName) => {
-      const option = document.createElement("option");
-      option.value = deviceName;
-      option.textContent = deviceName;
-      if (response.default_device && deviceName === response.default_device) {
-        option.selected = true;
-      }
-      elementDevicePicker.appendChild(option);
+    r.devices.forEach(name => {
+      const o = document.createElement("option");
+      o.value = name; o.textContent = name;
+      if (r.default_device && name === r.default_device) o.selected = true;
+      elDevPick.appendChild(o);
     });
   } catch (err) {
-    elementDevicePicker.innerHTML = `<option value="">Failed to list inputs: ${err}</option>`;
+    elDevPick.innerHTML = `<option value="">Failed to list inputs: ${err}</option>`;
   }
 }
 
-// ── Size polling ────────────────────────────────────────
 function startSizePolling() {
   if (sizePollInterval) return;
   sizePollInterval = setInterval(async () => {
     try {
-      const sizes: FileSizesResponse = await invoke("get_file_sizes");
-      elementFileSize.textContent = formatBytes(sizes.encoded_bytes);
-      elementRawSize.textContent = formatBytes(sizes.raw_bytes);
-      if (sizes.encoding_complete && !liveCapture) stopSizePolling();
+      const s: FileSizesResponse = await invoke("get_file_sizes");
+      elFileSize.textContent = formatBytes(s.encoded_bytes);
+      elRawSize.textContent = formatBytes(s.raw_bytes);
+      if (s.encoding_complete && !liveCapture) stopSizePolling();
     } catch { /* ignore */ }
   }, 200);
 }
@@ -86,112 +91,159 @@ function stopSizePolling() {
   if (sizePollInterval) { clearInterval(sizePollInterval); sizePollInterval = null; }
 }
 
-// ── Browse ───────────────────────────────────────────────
-elementBrowse.addEventListener("click", async () => {
-  try {
-    const c = getCodec();
-    const { ext, label } = codecExt(c);
-    const targetSelection = await save({
-      title: "Set Output Capture Target Location",
-      filters: [{ name: label, extensions: [ext] }]
-    });
-    if (targetSelection) {
-      fileTargetUri = targetSelection;
-      elementDisplay.value = targetSelection;
-    }
-  } catch (error) {
-    console.error("Native dialog failure:", error);
-  }
+elBrowse.addEventListener("click", async () => {
+  const c = elCodecPick.value;
+  const { ext, label } = codecExt(c);
+  const sel = await save({ title: "Set Output Location", filters: [{ name: label, extensions: [ext] }] });
+  if (sel) { fileTargetUri = sel; elDisplay.value = sel; }
 });
 
-// ── Pause ────────────────────────────────────────────────
-elementPause.addEventListener("click", async () => {
+elPause.addEventListener("click", async () => {
   try {
-    const isPausedNow: boolean = await invoke("toggle_pause");
-    if (isPausedNow) {
-      elementPause.textContent = "Resume";
-      elementPause.classList.add("state-paused");
-      elementState.textContent = "CAPTURE PAUSED";
-      elementRoot.classList.remove("recording");
-      elementRoot.classList.add("paused");
+    const paused: boolean = await invoke("toggle_pause");
+    if (paused) {
+      elPause.textContent = "Resume"; elPause.classList.add("state-paused");
+      elState.textContent = "CAPTURE PAUSED";
+      elRoot.classList.remove("recording"); elRoot.classList.add("paused");
     } else {
-      elementPause.textContent = "Pause";
-      elementPause.classList.remove("state-paused");
-      elementState.textContent = "CAPTURING AUDIO STREAM";
-      elementRoot.classList.remove("paused");
-      elementRoot.classList.add("recording");
+      elPause.textContent = "Pause"; elPause.classList.remove("state-paused");
+      elState.textContent = "CAPTURING AUDIO STREAM";
+      elRoot.classList.remove("paused"); elRoot.classList.add("recording");
     }
-  } catch (err) {
-    alert(`Pause Control Error: ${err}`);
-  }
+  } catch (err) { alert(`Pause: ${err}`); }
 });
 
-// ── Start / Stop ─────────────────────────────────────────
-elementTrigger.addEventListener("click", async () => {
+elTrigger.addEventListener("click", async () => {
   if (!liveCapture) {
-    if (!fileTargetUri) {
-      alert("Please map an explicit file destination using Browse first!");
-      return;
-    }
-    const selectedDevice = elementDevicePicker.value;
-    if (!selectedDevice) {
-      alert("Please select a valid audio source input device first!");
-      return;
-    }
-    const codecName = getCodec();
-
+    if (!fileTargetUri) { alert("Browse to select a destination file first!"); return; }
+    const dev = elDevPick.value;
+    if (!dev) { alert("Select an audio input device first!"); return; }
+    const codec = elCodecPick.value;
     try {
-      await invoke("start_recording", {
-        exportPath: fileTargetUri,
-        deviceName: selectedDevice,
-        codecName: codecName,
-      });
-
+      await invoke("start_recording", { exportPath: fileTargetUri, deviceName: dev, codecName: codec });
       liveCapture = true;
-      elementTrigger.textContent = "Stop / Export";
-      elementTrigger.className = "btn-action state-active";
-      elementPause.style.display = "block";
-      elementPause.textContent = "Pause";
-      elementPause.classList.remove("state-paused");
-      elementDevicePicker.disabled = true;
-      elementCodecPicker.disabled = true;
-      elementState.textContent = "CAPTURING AUDIO STREAM";
-      elementRoot.classList.add("recording");
-      elementFileSize.textContent = "0 B";
-      elementRawSize.textContent = "0 B";
+      elTrigger.textContent = "Stop / Export"; elTrigger.className = "btn-action state-active";
+      elPause.style.display = "block"; elPause.textContent = "Pause"; elPause.classList.remove("state-paused");
+      elDevPick.disabled = true; elCodecPick.disabled = true;
+      elState.textContent = "CAPTURING AUDIO STREAM"; elRoot.classList.add("recording");
+      elFileSize.textContent = "0 B"; elRawSize.textContent = "0 B";
       startSizePolling();
-    } catch (err) {
-      alert(`Initialization Error: ${err}`);
-    }
+    } catch (err) { alert(`Start: ${err}`); }
   } else {
     try {
       stopSizePolling();
       await invoke("stop_recording", { exportPath: fileTargetUri });
       liveCapture = false;
-      elementTrigger.textContent = "Start Capture";
-      elementTrigger.className = "btn-action state-idle";
-      elementPause.style.display = "none";
-      elementDevicePicker.disabled = false;
-      elementCodecPicker.disabled = false;
-      elementState.textContent = "FILE EXPORTED SUCCESSFULLY";
-      elementRoot.classList.remove("recording", "paused");
-
+      elTrigger.textContent = "Start Capture"; elTrigger.className = "btn-action state-idle";
+      elPause.style.display = "none";
+      elDevPick.disabled = false; elCodecPick.disabled = false;
+      elState.textContent = "FILE EXPORTED SUCCESSFULLY";
+      elRoot.classList.remove("recording", "paused");
       try {
-        const sizes: FileSizesResponse = await invoke("get_file_sizes");
-        elementFileSize.textContent = formatBytes(sizes.encoded_bytes);
-        elementRawSize.textContent = formatBytes(sizes.raw_bytes);
+        const s: FileSizesResponse = await invoke("get_file_sizes");
+        elFileSize.textContent = formatBytes(s.encoded_bytes);
+        elRawSize.textContent = formatBytes(s.raw_bytes);
       } catch { /* ignore */ }
-
-      setTimeout(() => {
-        if (!liveCapture) {
-          elementFileSize.textContent = "0 B";
-          elementRawSize.textContent = "0 B";
-        }
-      }, 5000);
-    } catch (err) {
-      alert(`Termination Error: ${err}`);
-    }
+      setTimeout(() => { if (!liveCapture) { elFileSize.textContent = "0 B"; elRawSize.textContent = "0 B"; } }, 5000);
+    } catch (err) { alert(`Stop: ${err}`); }
   }
 });
 
+// ── Converter ─────────────────────────────────────────────
+
+interface ConvEntry {
+  path: string;
+  name: string;
+  inputSize: string;
+  outputSize: string;
+  status: '' | 'done' | 'err';
+}
+
+interface ConvertResult {
+  input_bytes: number;
+  output_bytes: number;
+}
+
+const convFiles: ConvEntry[] = [];
+const elConvList = document.getElementById("conv-file-list") as HTMLDivElement;
+const elConvStart = document.getElementById("conv-start") as HTMLButtonElement;
+const elConvCodec = document.getElementById("conv-codec-picker") as HTMLSelectElement;
+
+function renderConvList() {
+  if (convFiles.length === 0) {
+    elConvList.innerHTML = '<div style="padding:1rem;color:var(--text-muted);text-align:center;font-size:0.8rem">No files added</div>';
+    return;
+  }
+  elConvList.innerHTML = convFiles.map((f, i) => `
+    <div class="file-entry">
+      <span class="name" title="${f.path}">${f.name}</span>
+      <span class="size-info">${f.inputSize} → ${f.outputSize || '—'}</span>
+      <span class="status${f.status ? ' ' + f.status : ''}">${f.status || 'queued'}</span>
+      <button data-idx="${i}">✕</button>
+    </div>
+  `).join('');
+  elConvList.querySelectorAll('button').forEach(btn => {
+    btn.addEventListener('click', () => {
+      convFiles.splice(parseInt(btn.dataset.idx!), 1);
+      renderConvList();
+    });
+  });
+}
+
+document.getElementById("conv-add-files")!.addEventListener("click", async () => {
+  const sel = await open({
+    title: "Select WAV Files",
+    multiple: true,
+    filters: [{ name: "WAV Audio", extensions: ["wav"] }],
+  });
+  if (!sel) return;
+  const paths = Array.isArray(sel) ? sel : [sel];
+  for (const p of paths) {
+    if (!p) continue;
+    const name = (p as string).split(/[\\/]/).pop() || p;
+    // Get input file size via Tauri fs metadata
+    let inputSize = "?";
+    try {
+      const meta: any = await invoke("get_file_meta", { path: p });
+      inputSize = formatBytes(meta.size);
+    } catch { /* ignore */ }
+    convFiles.push({ path: p as string, name: name as string, inputSize, outputSize: '', status: '' });
+  }
+  renderConvList();
+});
+
+elConvStart.addEventListener("click", async () => {
+  const pending = convFiles.filter(f => f.status !== 'done');
+  if (pending.length === 0) { alert("Add WAV files first!"); return; }
+  const codec = elConvCodec.value;
+  elConvStart.textContent = "Converting...";
+  elConvStart.disabled = true;
+
+  // Run all conversions concurrently via Promise.all
+  const tasks = pending.map(async (f, _idx) => {
+    const outExt = codec === 'opus' ? 'opus' : 'flac';
+    const outPath = f.path.replace(/\.wav$/i, `.${outExt}`);
+    try {
+      const r: ConvertResult = await invoke("convert_file", {
+        inputPath: f.path,
+        outputPath: outPath,
+        codecName: codec,
+      });
+      f.status = 'done';
+      f.outputSize = formatBytes(r.output_bytes);
+    } catch (e) {
+      f.status = 'err';
+      console.error(`Convert ${f.name}: ${e}`);
+    }
+    renderConvList();
+  });
+
+  await Promise.all(tasks);
+  elConvStart.textContent = "Convert All";
+  elConvStart.disabled = false;
+});
+
+// ── Init ──────────────────────────────────────────────────
+
 initDeviceList();
+renderConvList();

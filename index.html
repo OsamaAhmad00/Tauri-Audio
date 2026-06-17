@@ -5,6 +5,67 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Tauri Audio Recorder</title>
   <style>
+    /* ── Tabs ───────────────────────────────────────── */
+    .tab-nav {
+      display: flex;
+      gap: 0;
+      margin-bottom: 2rem;
+      border-bottom: 1px solid var(--border-color);
+    }
+    .tab-btn {
+      flex: 1;
+      padding: 0.75rem 1rem;
+      border: none;
+      background: transparent;
+      color: var(--text-muted);
+      font-size: 0.875rem;
+      font-weight: 600;
+      cursor: pointer;
+      border-bottom: 2px solid transparent;
+      transition: all 0.15s ease;
+    }
+    .tab-btn.active {
+      color: var(--text-primary);
+      border-bottom-color: var(--accent-color);
+    }
+    .tab-panel { display: none; }
+    .tab-panel.active { display: block; }
+
+    /* ── Converter file list ────────────────────────── */
+    .file-list {
+      max-height: 200px;
+      overflow-y: auto;
+      margin-bottom: 1rem;
+      border: 1px solid var(--border-color);
+      border-radius: 0.5rem;
+      background: var(--input-bg);
+    }
+    .file-entry {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 0.5rem 0.75rem;
+      font-size: 0.8rem;
+      border-bottom: 1px solid var(--border-color);
+      gap: 0.5rem;
+    }
+    .file-entry:last-child { border-bottom: none; }
+    .file-entry .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .file-entry .size-info { font-size: 0.7rem; color: var(--text-muted); min-width: 85px; text-align: right; font-variant-numeric: tabular-nums; }
+    .file-entry .status { font-size: 0.7rem; color: var(--text-muted); min-width: 42px; text-align: right; }
+    .file-entry .status.done { color: #22c55e; }
+    .file-entry .status.err { color: var(--danger-color); }
+    .file-entry button {
+      background: transparent;
+      border: 1px solid var(--border-color);
+      color: var(--text-muted);
+      padding: 0.2rem 0.5rem;
+      border-radius: 0.3rem;
+      cursor: pointer;
+      font-size: 0.7rem;
+    }
+    .file-entry button:hover { color: var(--danger-color); border-color: var(--danger-color); }
+
     :root {
       --bg-main: #0b0f19;
       --panel-bg: rgba(22, 28, 45, 0.6);
@@ -222,56 +283,85 @@
 <body>
 
 <div class="wrapper" id="component-root">
-  <h1>Recorder</h1>
-  <div class="subtitle">Lossless &amp; lossy audio capture — WAV, FLAC, or Opus</div>
-
-  <div class="form-group">
-    <label class="field-label">Audio Source Input</label>
-    <select id="device-picker">
-      <option value="">Querying target sources...</option>
-    </select>
+  <div class="tab-nav">
+    <button class="tab-btn active" data-tab="recorder">Recorder</button>
+    <button class="tab-btn" data-tab="converter">Converter</button>
   </div>
 
-  <div class="form-group">
-    <label class="field-label">Destination File Path</label>
-    <div class="picker-layout">
-      <input type="text" id="target-display" placeholder="Select output location..." readonly />
-      <button class="btn-browse" id="action-browse">Browse</button>
+  <!-- ── Recorder tab ──────────────────────────────── -->
+  <div class="tab-panel active" id="tab-recorder">
+    <div class="subtitle">Lossless &amp; lossy audio capture — WAV, FLAC, or Opus</div>
+
+    <div class="form-group">
+      <label class="field-label">Audio Source Input</label>
+      <select id="device-picker">
+        <option value="">Querying target sources...</option>
+      </select>
+    </div>
+
+    <div class="form-group">
+      <label class="field-label">Destination File Path</label>
+      <div class="picker-layout">
+        <input type="text" id="target-display" placeholder="Select output location..." readonly />
+        <button class="btn-browse" id="action-browse">Browse</button>
+      </div>
+    </div>
+
+    <div class="form-group">
+      <label class="field-label">Encoding Format</label>
+      <select id="codec-picker">
+        <option value="opus">Opus — lossy, very small files (best at 48 kHz)</option>
+        <option value="flac">FLAC — lossless, ~50–60% smaller than WAV</option>
+        <option value="wav">WAV — uncompressed PCM, largest files</option>
+      </select>
+    </div>
+
+    <div class="control-actions">
+      <button class="btn-action state-idle" id="action-trigger">Start Capture</button>
+      <button class="btn-pause" id="action-pause">Pause</button>
+    </div>
+
+    <div class="status-panel">
+      <span class="status-text" id="display-state">SYSTEM READY</span>
+      <div class="audio-waves">
+        <div class="wave-line"></div><div class="wave-line"></div>
+        <div class="wave-line"></div><div class="wave-line"></div>
+      </div>
+    </div>
+
+    <div class="sizes-panel">
+      <div class="size-item">
+        <span class="size-label">File Size</span>
+        <span class="size-value" id="file-size">0 B</span>
+      </div>
+      <div class="size-item">
+        <span class="size-label">Raw PCM</span>
+        <span class="size-value" id="raw-size">0 B</span>
+      </div>
     </div>
   </div>
 
-  <div class="form-group">
-    <label class="field-label">Encoding Format</label>
-    <select id="codec-picker">
-      <option value="flac">FLAC — lossless, ~50–60% smaller than WAV</option>
-      <option value="wav">WAV — uncompressed PCM, largest files</option>
-      <option value="opus">Opus — lossy, very small files (best at 48 kHz)</option>
-    </select>
-  </div>
+  <!-- ── Converter tab ─────────────────────────────── -->
+  <div class="tab-panel" id="tab-converter">
+    <div class="subtitle">Convert WAV files to FLAC or Opus</div>
 
-  <div class="control-actions">
-    <button class="btn-action state-idle" id="action-trigger">Start Capture</button>
-    <button class="btn-pause" id="action-pause">Pause</button>
-  </div>
-
-  <div class="status-panel">
-    <span class="status-text" id="display-state">SYSTEM READY</span>
-    <div class="audio-waves">
-      <div class="wave-line"></div>
-      <div class="wave-line"></div>
-      <div class="wave-line"></div>
-      <div class="wave-line"></div>
+    <div class="form-group">
+      <label class="field-label">Output Format</label>
+      <select id="conv-codec-picker">
+        <option value="opus">Opus — lossy, very small files</option>
+        <option value="flac">FLAC — lossless compression</option>
+      </select>
     </div>
-  </div>
 
-  <div class="sizes-panel">
-    <div class="size-item">
-      <span class="size-label">File Size</span>
-      <span class="size-value" id="file-size">0 B</span>
+    <div class="control-actions" style="margin-bottom:1rem">
+      <button class="btn-action state-idle" id="conv-add-files" style="flex:1">Add WAV Files</button>
+      <button class="btn-action state-idle" id="conv-start" style="flex:1">Convert All</button>
     </div>
-    <div class="size-item">
-      <span class="size-label">Raw PCM</span>
-      <span class="size-value" id="raw-size">0 B</span>
+
+    <div class="file-list" id="conv-file-list">
+      <div style="padding:1rem;color:var(--text-muted);text-align:center;font-size:0.8rem">
+        No files added
+      </div>
     </div>
   </div>
 </div>

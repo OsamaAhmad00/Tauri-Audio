@@ -11,7 +11,7 @@ use flacenc::bitsink::ByteSink;
 use flacenc::component::BitRepr;
 use flacenc::error::Verify;
 use flacenc::source::Fill;
-use hound::WavWriter;
+use hound::{WavReader, WavWriter};
 
 const FLAC_BLOCK: usize = 4096;
 const OPUS_FRAME_MS: usize = 20;
@@ -528,7 +528,7 @@ fn start_recording(
             }
             let enc = OpusEnc::new(ch, rate)?;
 
-            let mut file =
+            let file =
                 File::create(&export_path).map_err(|e| format!("File: {e}"))?;
             let mut ow = OggWriter::new(file);
             ow.write_page(&enc.opus_head(), 0)
@@ -691,6 +691,159 @@ fn get_file_sizes(
         raw_bytes: raw,
         encoding_complete: matches!(c, Codec::Wav) || enc > 0,
     })
+}
+
+// ── File metadata ───────────────────────────────────────────
+
+#[derive(serde::Serialize)]
+struct FileMeta {
+    size: u64,
+}
+
+#[tauri::command]
+fn get_file_meta(path: String) -> Result<FileMeta, String> {
+    let meta = std::fs::metadata(&path).map_err(|e| format!("Stat: {e}"))?;
+    Ok(FileMeta { size: meta.len() })
+}
+
+// ── File converter ──────────────────────────────────────────
+
+#[derive(serde::Serialize)]
+struct ConvertResult {
+    input_bytes: u64,
+    output_bytes: u64,
+}
+
+#[tauri::command]
+async fn convert_file(
+    input_path: String,
+    output_path: String,
+    codec_name: String,
+) -> Result<ConvertResult, String> {
+    let input_bytes = std::fs::metadata(&input_path)
+        .map_err(|e| format!("Stat input: {e}"))?
+        .len();
+
+    // Offload CPU-bound work to blocking thread pool (move owned Strings)
+    let inp = input_path.clone();
+    let out = output_path.clone();
+    let cdc = codec_name.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        convert_sync(&inp, &out, &cdc)
+    })
+    .await
+    .map_err(|e| format!("Join: {e}"))??;
+
+    let output_bytes = std::fs::metadata(&output_path)
+        .map_err(|e| format!("Stat output: {e}"))?
+        .len();
+
+    Ok(ConvertResult {
+        input_bytes,
+        output_bytes,
+    })
+}
+
+fn convert_sync(input_path: &str, output_path: &str, codec_name: &str) -> Result<(), String> {
+    let codec = Codec::from_str(codec_name)?;
+    if matches!(codec, Codec::Wav) {
+        return Err("Conversion target must be FLAC or Opus".into());
+    }
+
+    let mut reader = WavReader::open(input_path)
+        .map_err(|e| format!("Open WAV: {e}"))?;
+    let spec = reader.spec();
+    let ch = spec.channels as usize;
+    let rate = spec.sample_rate as usize;
+
+    if spec.bits_per_sample != 16 || spec.sample_format != hound::SampleFormat::Int {
+        return Err("Only 16-bit integer WAV files are supported".into());
+    }
+
+    let samples: Vec<i16> = reader
+        .samples::<i16>()
+        .collect::<Result<Vec<i16>, _>>()
+        .map_err(|e| format!("Read WAV: {e}"))?;
+
+    match codec {
+        Codec::Wav => unreachable!(),
+        Codec::Flac => {
+            let blk = FLAC_BLOCK;
+            let mut enc = FlacEnc::new(ch, rate, blk)?;
+            let hdr = enc.header(0).to_vec();
+            let mut file =
+                File::create(output_path).map_err(|e| format!("Create: {e}"))?;
+            file.write_all(&hdr)
+                .map_err(|e| format!("Write hdr: {e}"))?;
+
+            let chunk_n = blk * ch;
+            let mut pos = 0;
+            let mut fnum = 0;
+            while pos + chunk_n <= samples.len() {
+                let fb = enc
+                    .encode(&samples[pos..pos + chunk_n], fnum)
+                    .map_err(|e| format!("FLAC: {e}"))?;
+                file.write_all(fb).map_err(|e| format!("Write: {e}"))?;
+                pos += chunk_n;
+                fnum += 1;
+            }
+            let rem = samples.len() - pos;
+            if rem >= ch && rem / ch >= 16 {
+                let used = (rem / ch) * ch;
+                let fb = enc
+                    .encode(&samples[pos..pos + used], fnum)
+                    .map_err(|e| format!("FLAC final: {e}"))?;
+                file.write_all(fb).map_err(|e| format!("Write: {e}"))?;
+                pos += used;
+            }
+            let total = pos / ch;
+            let hdr = enc.header(total).to_vec();
+            file.seek(SeekFrom::Start(0))
+                .map_err(|e| format!("Seek: {e}"))?;
+            file.write_all(&hdr)
+                .map_err(|e| format!("Write hdr: {e}"))?;
+        }
+        Codec::Opus => {
+            if ![8000, 12000, 16000, 24000, 48000].contains(&rate) {
+                return Err(format!(
+                    "Opus requires 8/12/16/24/48 kHz, got {rate} Hz"
+                ));
+            }
+            let mut enc = OpusEnc::new(ch, rate)?;
+            let mut file =
+                File::create(output_path).map_err(|e| format!("Create: {e}"))?;
+            let mut ow = OggWriter::new(file);
+            ow.write_page(&enc.opus_head(), 0)
+                .map_err(|e| format!("Ogg: {e}"))?;
+            ow.write_page(&OpusEnc::opus_tags(), 0)
+                .map_err(|e| format!("Ogg: {e}"))?;
+
+            let frame_n = enc.frame_samples * enc.in_ch;
+            let mut pos = 0;
+            while pos + frame_n <= samples.len() {
+                let post_granule = enc.granule() + enc.frame_samples as u64;
+                let pkt = enc
+                    .encode(&samples[pos..pos + frame_n])
+                    .map_err(|e| format!("Opus: {e}"))?;
+                ow.write_page(pkt, post_granule)
+                    .map_err(|e| format!("Ogg: {e}"))?;
+                pos += frame_n;
+            }
+            let rem = samples.len() - pos;
+            if rem > 0 {
+                let mut padded = vec![0i16; frame_n];
+                padded[..rem].copy_from_slice(&samples[pos..]);
+                let post_granule = enc.granule() + enc.frame_samples as u64;
+                let pkt = enc.encode(&padded)
+                    .map_err(|e| format!("Opus final: {e}"))?;
+                ow.write_page(pkt, post_granule)
+                    .map_err(|e| format!("Ogg: {e}"))?;
+            }
+            let file = ow.into_inner();
+            let _ = file.sync_all();
+        }
+    }
+    Ok(())
 }
 
 // ── FLAC consumer ───────────────────────────────────────────
@@ -881,7 +1034,9 @@ pub fn run() {
             start_recording,
             stop_recording,
             toggle_pause,
-            get_file_sizes
+            get_file_sizes,
+            convert_file,
+            get_file_meta
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

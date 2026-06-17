@@ -12,8 +12,7 @@ const elementDisplay = document.getElementById("target-display") as HTMLInputEle
 const elementState = document.getElementById("display-state") as HTMLSpanElement;
 const elementRoot = document.getElementById("component-root") as HTMLDivElement;
 const elementDevicePicker = document.getElementById("device-picker") as HTMLSelectElement;
-const elementCodecToggle = document.getElementById("codec-toggle") as HTMLInputElement;
-const elementCodecHint = document.getElementById("codec-hint") as HTMLSpanElement;
+const elementCodecPicker = document.getElementById("codec-picker") as HTMLSelectElement;
 const elementFileSize = document.getElementById("file-size") as HTMLSpanElement;
 const elementRawSize = document.getElementById("raw-size") as HTMLSpanElement;
 
@@ -36,6 +35,16 @@ function formatBytes(bytes: number): string {
   return `${val.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
 }
 
+function getCodec(): string { return elementCodecPicker.value; }
+
+function codecExt(c: string): { ext: string; label: string } {
+  switch (c) {
+    case "wav":  return { ext: "wav", label: "Waveform Audio File" };
+    case "opus": return { ext: "opus", label: "Opus Compressed Audio" };
+    default:     return { ext: "flac", label: "FLAC Compressed Audio" };
+  }
+}
+
 async function initDeviceList() {
   try {
     const response: AudioDevicesResponse = await invoke("get_audio_devices");
@@ -50,26 +59,15 @@ async function initDeviceList() {
       const option = document.createElement("option");
       option.value = deviceName;
       option.textContent = deviceName;
-
       if (response.default_device && deviceName === response.default_device) {
         option.selected = true;
       }
-
       elementDevicePicker.appendChild(option);
     });
   } catch (err) {
     elementDevicePicker.innerHTML = `<option value="">Failed to list inputs: ${err}</option>`;
   }
 }
-
-// ── Codec toggle ────────────────────────────────────────
-elementCodecToggle.addEventListener("change", () => {
-  if (elementCodecToggle.checked) {
-    elementCodecHint.textContent = "Uncompressed PCM — highest quality, larger files";
-  } else {
-    elementCodecHint.textContent = "FLAC lossless compression — ~50–60% smaller files";
-  }
-});
 
 // ── Size polling ────────────────────────────────────────
 function startSizePolling() {
@@ -79,40 +77,24 @@ function startSizePolling() {
       const sizes: FileSizesResponse = await invoke("get_file_sizes");
       elementFileSize.textContent = formatBytes(sizes.encoded_bytes);
       elementRawSize.textContent = formatBytes(sizes.raw_bytes);
-
-      // When FLAC encoding finishes (after stop), show the real compressed size
-      if (sizes.encoding_complete && !liveCapture) {
-        elementFileSize.textContent = formatBytes(sizes.encoded_bytes);
-        stopSizePolling();
-      }
-    } catch {
-      // Silently ignore polling errors
-    }
-  }, 20);
+      if (sizes.encoding_complete && !liveCapture) stopSizePolling();
+    } catch { /* ignore */ }
+  }, 200);
 }
 
 function stopSizePolling() {
-  if (sizePollInterval) {
-    clearInterval(sizePollInterval);
-    sizePollInterval = null;
-  }
+  if (sizePollInterval) { clearInterval(sizePollInterval); sizePollInterval = null; }
 }
 
 // ── Browse ───────────────────────────────────────────────
 elementBrowse.addEventListener("click", async () => {
   try {
-    const useRaw = elementCodecToggle.checked;
-    const ext = useRaw ? "wav" : "flac";
-    const extLabel = useRaw ? "Waveform Audio File" : "FLAC Compressed Audio";
-
+    const c = getCodec();
+    const { ext, label } = codecExt(c);
     const targetSelection = await save({
       title: "Set Output Capture Target Location",
-      filters: [{
-        name: extLabel,
-        extensions: [ext]
-      }]
+      filters: [{ name: label, extensions: [ext] }]
     });
-
     if (targetSelection) {
       fileTargetUri = targetSelection;
       elementDisplay.value = targetSelection;
@@ -126,7 +108,6 @@ elementBrowse.addEventListener("click", async () => {
 elementPause.addEventListener("click", async () => {
   try {
     const isPausedNow: boolean = await invoke("toggle_pause");
-
     if (isPausedNow) {
       elementPause.textContent = "Resume";
       elementPause.classList.add("state-paused");
@@ -152,20 +133,18 @@ elementTrigger.addEventListener("click", async () => {
       alert("Please map an explicit file destination using Browse first!");
       return;
     }
-
     const selectedDevice = elementDevicePicker.value;
     if (!selectedDevice) {
       alert("Please select a valid audio source input device first!");
       return;
     }
-
-    const useRaw = elementCodecToggle.checked; // checked = lossless raw WAV
+    const codecName = getCodec();
 
     try {
       await invoke("start_recording", {
         exportPath: fileTargetUri,
         deviceName: selectedDevice,
-        useCodec: !useRaw // use_codec=true means FLAC compressed
+        codecName: codecName,
       });
 
       liveCapture = true;
@@ -174,13 +153,10 @@ elementTrigger.addEventListener("click", async () => {
       elementPause.style.display = "block";
       elementPause.textContent = "Pause";
       elementPause.classList.remove("state-paused");
-
       elementDevicePicker.disabled = true;
-      elementCodecToggle.disabled = true;
+      elementCodecPicker.disabled = true;
       elementState.textContent = "CAPTURING AUDIO STREAM";
       elementRoot.classList.add("recording");
-
-      // Reset size displays
       elementFileSize.textContent = "0 B";
       elementRawSize.textContent = "0 B";
       startSizePolling();
@@ -190,31 +166,22 @@ elementTrigger.addEventListener("click", async () => {
   } else {
     try {
       stopSizePolling();
-
-      await invoke("stop_recording", {
-        exportPath: fileTargetUri
-      });
-
+      await invoke("stop_recording", { exportPath: fileTargetUri });
       liveCapture = false;
       elementTrigger.textContent = "Start Capture";
       elementTrigger.className = "btn-action state-idle";
       elementPause.style.display = "none";
-
       elementDevicePicker.disabled = false;
-      elementCodecToggle.disabled = false;
+      elementCodecPicker.disabled = false;
       elementState.textContent = "FILE EXPORTED SUCCESSFULLY";
       elementRoot.classList.remove("recording", "paused");
 
-      // Final size fetch
       try {
         const sizes: FileSizesResponse = await invoke("get_file_sizes");
         elementFileSize.textContent = formatBytes(sizes.encoded_bytes);
         elementRawSize.textContent = formatBytes(sizes.raw_bytes);
-      } catch {
-        // Ignore
-      }
+      } catch { /* ignore */ }
 
-      // Keep sizes visible briefly so user can see final stats
       setTimeout(() => {
         if (!liveCapture) {
           elementFileSize.textContent = "0 B";

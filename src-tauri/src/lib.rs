@@ -1,7 +1,8 @@
+use std::cell::UnsafeCell;
 use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
-use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -12,37 +13,120 @@ use flacenc::error::Verify;
 use flacenc::source::Fill;
 use hound::WavWriter;
 
-/// FLAC block size: number of per-channel samples per frame.
-const FLAC_BLOCK_SIZE: usize = 4096;
+const FLAC_BLOCK: usize = 4096;
+const OPUS_FRAME_MS: usize = 20;
+const RING_CAP: usize = 1 << 18;
 
-struct AudioRecorderState {
-    writer: Arc<Mutex<Option<WavWriter<BufWriter<File>>>>>,
-    stream: Arc<Mutex<Option<cpal::Stream>>>,
-    is_paused: Arc<AtomicBool>,
-    /// Actual bytes written to the output file
-    encoded_bytes: Arc<AtomicU64>,
-    /// Total raw PCM sample bytes received (samples × 2 for i16)
-    raw_bytes: Arc<AtomicU64>,
-    /// Accumulated i16 samples for FLAC encoding
-    sample_buffer: Arc<Mutex<Vec<i16>>>,
-    /// Whether we are using a codec (true = FLAC compressed, false = raw WAV)
-    use_codec: Arc<AtomicBool>,
-    /// Cached audio config for FLAC encoding
-    audio_config: Arc<Mutex<Option<AudioConfig>>>,
-    /// Export path for the FLAC background encoder thread
-    flac_export_path: Arc<Mutex<Option<String>>>,
-    /// Stop flag for the FLAC background encoder thread
-    flac_stop_flag: Arc<AtomicBool>,
-    /// Handle for the FLAC background encoder thread
-    flac_thread: Arc<Mutex<Option<JoinHandle<()>>>>,
-    /// Number of interleaved samples already encoded to FLAC frames
-    encoded_sample_count: Arc<AtomicU64>,
+// ── Lock-free SPSC ring buffer ──────────────────────────────
+
+struct Ring {
+    buf: Box<[UnsafeCell<i16>]>,
+    head: AtomicUsize,
+    tail: AtomicUsize,
+    mask: usize,
 }
 
-#[derive(Clone, Copy)]
-struct AudioConfig {
-    channels: u16,
-    sample_rate: u32,
+unsafe impl Sync for Ring {}
+
+impl Ring {
+    fn new(capacity: usize) -> Self {
+        let cap = capacity.next_power_of_two();
+        let buf = (0..cap).map(|_| UnsafeCell::new(0i16)).collect();
+        Self {
+            buf,
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+            mask: cap - 1,
+        }
+    }
+
+    fn push(&self, src: &[i16]) -> usize {
+        let h = self.head.load(Ordering::Relaxed);
+        let t = self.tail.load(Ordering::Acquire);
+        let free = self.buf.len() - (h - t);
+        let n = src.len().min(free);
+        if n == 0 {
+            return 0;
+        }
+        let start = h & self.mask;
+        let end = start + n;
+        unsafe {
+            let ptr = self.buf.as_ptr() as *mut i16;
+            if end <= self.buf.len() {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), ptr.add(start), n);
+            } else {
+                let first = self.buf.len() - start;
+                std::ptr::copy_nonoverlapping(src.as_ptr(), ptr.add(start), first);
+                std::ptr::copy_nonoverlapping(src.as_ptr().add(first), ptr, n - first);
+            }
+        }
+        self.head.store(h + n, Ordering::Release);
+        n
+    }
+
+    fn pop_into(&self, dst: &mut [i16]) -> usize {
+        let t = self.tail.load(Ordering::Relaxed);
+        let h = self.head.load(Ordering::Acquire);
+        let avail = h - t;
+        let n = dst.len().min(avail);
+        if n == 0 {
+            return 0;
+        }
+        let start = t & self.mask;
+        let end = start + n;
+        unsafe {
+            let ptr = self.buf.as_ptr() as *const i16;
+            if end <= self.buf.len() {
+                std::ptr::copy_nonoverlapping(ptr.add(start), dst.as_mut_ptr(), n);
+            } else {
+                let first = self.buf.len() - start;
+                std::ptr::copy_nonoverlapping(ptr.add(start), dst.as_mut_ptr(), first);
+                std::ptr::copy_nonoverlapping(ptr, dst.as_mut_ptr().add(first), n - first);
+            }
+        }
+        self.tail.store(t + n, Ordering::Release);
+        n
+    }
+
+    fn available(&self) -> usize {
+        let h = self.head.load(Ordering::Acquire);
+        let t = self.tail.load(Ordering::Relaxed);
+        h.saturating_sub(t)
+    }
+}
+
+// ── Shared state ────────────────────────────────────────────
+
+struct AudioRecorderState {
+    writer: Arc<std::sync::Mutex<Option<WavWriter<BufWriter<File>>>>>,
+    stream: Arc<std::sync::Mutex<Option<cpal::Stream>>>,
+    is_paused: Arc<AtomicBool>,
+    encoded_bytes: Arc<AtomicU64>,
+    raw_bytes: Arc<AtomicU64>,
+    ring: Arc<Ring>,
+    codec: Arc<std::sync::Mutex<Codec>>,
+    stop_flag: Arc<AtomicBool>,
+    bg_thread: Arc<std::sync::Mutex<Option<JoinHandle<()>>>>,
+    encoded_sample_count: Arc<AtomicU64>,
+    scratch: Arc<std::sync::Mutex<Vec<i16>>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Codec {
+    Wav,
+    Flac,
+    Opus,
+}
+
+impl Codec {
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "wav" => Ok(Self::Wav),
+            "flac" => Ok(Self::Flac),
+            "opus" => Ok(Self::Opus),
+            _ => Err(format!("Unknown codec: {s}")),
+        }
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -58,6 +142,276 @@ struct FileSizesResponse {
     encoding_complete: bool,
 }
 
+// ── FLAC encoder ────────────────────────────────────────────
+
+struct FlacEnc {
+    i32_buf: Vec<i32>,
+    framebuf: flacenc::source::FrameBuf,
+    sink: ByteSink,
+    hdr_sink: ByteSink,
+    config: flacenc::error::Verified<flacenc::config::Encoder>,
+    stream_info: flacenc::component::StreamInfo,
+    min_block: usize,
+}
+
+impl FlacEnc {
+    fn new(ch: usize, rate: usize, blk: usize) -> Result<Self, String> {
+        let framebuf = flacenc::source::FrameBuf::with_size(ch, blk)
+            .map_err(|e| format!("FLAC FrameBuf: {e:?}"))?;
+        let config = flacenc::config::Encoder::default()
+            .into_verified()
+            .map_err(|e| format!("FLAC config: {e:?}"))?;
+        let stream_info = flacenc::component::StreamInfo::new(rate, ch, 16)
+            .map_err(|e| format!("FLAC StreamInfo: {e:?}"))?;
+        Ok(Self {
+            i32_buf: Vec::with_capacity(blk * ch),
+            framebuf,
+            sink: ByteSink::with_capacity(blk * ch * 2),
+            hdr_sink: ByteSink::with_capacity(64),
+            config,
+            stream_info,
+            min_block: blk,
+        })
+    }
+
+    fn encode(&mut self, chunk: &[i16], fnum: usize) -> Result<&[u8], String> {
+        let n = chunk.len();
+        if self.i32_buf.len() < n {
+            self.i32_buf.resize(n, 0i32);
+        }
+        for (d, s) in self.i32_buf.iter_mut().zip(chunk) {
+            *d = *s as i32;
+        }
+        let blk = n / self.stream_info.channels();
+        if self.framebuf.size() != blk {
+            self.framebuf.resize(blk);
+        }
+        self.framebuf
+            .fill_interleaved(&self.i32_buf[..n])
+            .map_err(|e| format!("FLAC fill: {e:?}"))?;
+        let frame = flacenc::encode_fixed_size_frame(
+            &self.config,
+            &self.framebuf,
+            fnum,
+            &self.stream_info,
+        )
+        .map_err(|e| format!("FLAC frame: {e:?}"))?;
+        self.sink.clear();
+        frame.write(&mut self.sink).ok();
+        if blk < self.min_block {
+            self.min_block = blk;
+        }
+        Ok(self.sink.as_slice())
+    }
+
+    fn header(&mut self, total: usize) -> &[u8] {
+        let mut info = self.stream_info.clone();
+        info.set_total_samples(total);
+        let min = if total == 0 {
+            FLAC_BLOCK
+        } else {
+            self.min_block.max(16)
+        };
+        let _ = info.set_block_sizes(min, FLAC_BLOCK);
+        let stream = flacenc::component::Stream::with_stream_info(info);
+        self.hdr_sink.clear();
+        stream.write(&mut self.hdr_sink).ok();
+        self.hdr_sink.as_slice()
+    }
+}
+
+// ── Opus encoder ────────────────────────────────────────────
+
+struct OpusEnc {
+    enc: opus::Encoder,
+    pkt: Vec<u8>,
+    mix_buf: Vec<i16>,
+    granule: usize,
+    frame_samples: usize,
+    out_ch: usize,
+    in_ch: usize,
+    rate: usize,
+}
+
+impl OpusEnc {
+    fn new(device_channels: usize, rate: usize) -> Result<Self, String> {
+        let out_ch = if device_channels >= 2 { 2 } else { 1 };
+        let ch_enum = match out_ch {
+            1 => opus::Channels::Mono,
+            _ => opus::Channels::Stereo,
+        };
+        let enc = opus::Encoder::new(rate as u32, ch_enum, opus::Application::Audio)
+            .map_err(|e| format!("Opus init: {e}"))?;
+        let frame_size = rate * OPUS_FRAME_MS / 1000;
+        Ok(Self {
+            enc,
+            pkt: Vec::with_capacity(1275 * out_ch),
+            mix_buf: Vec::with_capacity(frame_size * out_ch),
+            granule: 0,
+            frame_samples: frame_size,
+            out_ch,
+            in_ch: device_channels,
+            rate,
+        })
+    }
+
+    fn encode(&mut self, pcm: &[i16]) -> Result<&[u8], String> {
+        let max_pkt = 1275 * self.out_ch;
+        self.pkt.resize(max_pkt, 0u8);
+
+        let frame_size = self.frame_samples;
+        let in_ch = self.in_ch;
+        let out_ch = self.out_ch;
+
+        let written = if in_ch == out_ch {
+            self.enc
+                .encode(pcm, &mut self.pkt)
+                .map_err(|e| format!("Opus: {e}"))?
+        } else if out_ch == 1 {
+            let needed = frame_size;
+            if self.mix_buf.len() < needed {
+                self.mix_buf.resize(needed, 0i16);
+            }
+            for i in 0..frame_size {
+                let mut sum: i32 = 0;
+                for c in 0..in_ch {
+                    sum += pcm[i * in_ch + c] as i32;
+                }
+                self.mix_buf[i] = (sum / in_ch as i32) as i16;
+            }
+            self.enc
+                .encode(&self.mix_buf[..needed], &mut self.pkt)
+                .map_err(|e| format!("Opus: {e}"))?
+        } else {
+            let even_count = (in_ch + 1) / 2;
+            let odd_count = in_ch / 2;
+            let needed = frame_size * 2;
+            if self.mix_buf.len() < needed {
+                self.mix_buf.resize(needed, 0i16);
+            }
+            for i in 0..frame_size {
+                let base = i * in_ch;
+                let mut l_sum: i32 = 0;
+                let mut r_sum: i32 = 0;
+                for c in 0..in_ch {
+                    let s = pcm[base + c] as i32;
+                    if c % 2 == 0 {
+                        l_sum += s;
+                    } else {
+                        r_sum += s;
+                    }
+                }
+                self.mix_buf[i * 2] = (l_sum / even_count as i32) as i16;
+                self.mix_buf[i * 2 + 1] = (r_sum / odd_count as i32) as i16;
+            }
+            self.enc
+                .encode(&self.mix_buf[..needed], &mut self.pkt)
+                .map_err(|e| format!("Opus: {e}"))?
+        };
+        self.pkt.truncate(written);
+        self.granule += self.frame_samples;
+        Ok(&self.pkt)
+    }
+
+    fn granule(&self) -> u64 {
+        self.granule as u64
+    }
+
+    fn opus_head(&self) -> Vec<u8> {
+        let pre_skip: u16 = 3840;
+        let mut h = Vec::with_capacity(19);
+        h.extend_from_slice(b"OpusHead");
+        h.push(1);
+        h.push(self.out_ch as u8);
+        h.extend_from_slice(&pre_skip.to_le_bytes());
+        h.extend_from_slice(&(self.rate as u32).to_le_bytes());
+        h.extend_from_slice(&0u16.to_le_bytes());
+        h.push(0);
+        h
+    }
+
+    fn opus_tags() -> Vec<u8> {
+        let vendor = b"tauri-recorder";
+        let mut t = Vec::with_capacity(8 + vendor.len() + 4);
+        t.extend_from_slice(b"OpusTags");
+        t.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+        t.extend_from_slice(vendor);
+        t.extend_from_slice(&0u32.to_le_bytes());
+        t
+    }
+}
+
+// ── Minimal Ogg page writer ─────────────────────────────────
+
+struct OggWriter<W: Write> {
+    w: W,
+    page_seq: u32,
+}
+
+impl<W: Write> OggWriter<W> {
+    fn new(w: W) -> Self {
+        Self { w, page_seq: 0 }
+    }
+
+    fn with_seq(w: W, seq: u32) -> Self {
+        Self { w, page_seq: seq }
+    }
+
+    fn write_page(&mut self, packet: &[u8], granule: u64) -> std::io::Result<()> {
+        let nseg = (packet.len() + 254) / 255;
+        let mut page = Vec::with_capacity(27 + nseg + packet.len());
+
+        page.extend_from_slice(b"OggS");
+        page.push(0);
+        let mut flags: u8 = 0;
+        if self.page_seq == 0 {
+            flags |= 0x02;
+        }
+        page.push(flags);
+        page.extend_from_slice(&granule.to_le_bytes());
+        page.extend_from_slice(&1u32.to_le_bytes());
+        page.extend_from_slice(&self.page_seq.to_le_bytes());
+        page.extend_from_slice(&0u32.to_le_bytes());
+        page.push(nseg as u8);
+
+        let mut rem = packet.len();
+        for _ in 0..nseg {
+            let sz = rem.min(255);
+            page.push(sz as u8);
+            rem -= sz;
+        }
+        page.extend_from_slice(packet);
+
+        let crc = crc32(&page);
+        page[22..26].copy_from_slice(&crc.to_le_bytes());
+
+        self.w.write_all(&page)?;
+        self.page_seq += 1;
+        Ok(())
+    }
+
+    fn into_inner(self) -> W {
+        self.w
+    }
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0;
+    for &byte in data {
+        crc ^= (byte as u32) << 24;
+        for _ in 0..8 {
+            crc = if (crc & 0x8000_0000) != 0 {
+                (crc << 1) ^ 0x04C1_1DB7
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
+}
+
+// ── Helpers ─────────────────────────────────────────────────
+
 fn get_audio_host() -> cpal::Host {
     #[cfg(target_os = "windows")]
     {
@@ -69,60 +423,25 @@ fn get_audio_host() -> cpal::Host {
     }
 }
 
+// ── Tauri commands ──────────────────────────────────────────
+
 #[tauri::command]
 fn get_audio_devices() -> Result<AudioDevicesResponse, String> {
     let host = get_audio_host();
     let devices = host
         .input_devices()
-        .map_err(|e| format!("Failed to list input devices: {}", e))?;
-
-    let mut device_names = Vec::new();
-    for device in devices {
-        if let Ok(name) = device.name() {
-            device_names.push(name);
+        .map_err(|e| format!("Inputs: {e}"))?;
+    let mut names = Vec::new();
+    for d in devices {
+        if let Ok(n) = d.name() {
+            names.push(n);
         }
     }
-
-    let default_device = host.default_input_device().and_then(|d| d.name().ok());
-
+    let def = host.default_input_device().and_then(|d| d.name().ok());
     Ok(AudioDevicesResponse {
-        devices: device_names,
-        default_device,
+        devices: names,
+        default_device: def,
     })
-}
-
-/// Encode a slice of i16 interleaved samples into a single FLAC Frame.
-/// Returns the frame's byte representation (header + subframes + CRC), NOT a
-/// full FLAC stream with STREAMINFO.
-fn encode_samples_to_flac_frame(
-    samples: &[i16],
-    channels: usize,
-    sample_rate: usize,
-    block_size: usize,
-    frame_number: usize,
-    flac_config: &flacenc::error::Verified<flacenc::config::Encoder>,
-    stream_info: &flacenc::component::StreamInfo,
-) -> Result<Vec<u8>, String> {
-    let samples_i32: Vec<i32> = samples.iter().map(|&s| s as i32).collect();
-
-    let mut framebuf = flacenc::source::FrameBuf::with_size(channels, block_size)
-        .map_err(|e| format!("FrameBuf error: {e:?}"))?;
-    framebuf
-        .fill_interleaved(&samples_i32)
-        .map_err(|e| format!("FrameBuf fill error: {e:?}"))?;
-
-    let frame = flacenc::encode_fixed_size_frame(
-        flac_config,
-        &framebuf,
-        frame_number,
-        stream_info,
-    )
-    .map_err(|e| format!("Frame encoding failed: {e:?}"))?;
-
-    let mut sink = ByteSink::new();
-    frame.write(&mut sink).ok();
-
-    Ok(sink.as_slice().to_vec())
 }
 
 #[tauri::command]
@@ -130,348 +449,211 @@ fn start_recording(
     state: tauri::State<'_, AudioRecorderState>,
     export_path: String,
     device_name: String,
-    use_codec: bool,
+    codec_name: String,
 ) -> Result<(), String> {
-    // Stop any lingering FLAC encoder thread from a previous recording
-    state.flac_stop_flag.store(true, Ordering::SeqCst);
-    if let Ok(mut h) = state.flac_thread.lock() {
-        if let Some(handle) = h.take() {
-            let _ = handle.join();
+    let codec = Codec::from_str(&codec_name)?;
+
+    // Stop previous session
+    state.stop_flag.store(true, Ordering::SeqCst);
+    if let Ok(mut h) = state.bg_thread.lock() {
+        if let Some(h) = h.take() {
+            let _ = h.join();
         }
     }
-    state.flac_stop_flag.store(false, Ordering::SeqCst);
+    state.stop_flag.store(false, Ordering::SeqCst);
 
     state.is_paused.store(false, Ordering::SeqCst);
     state.encoded_bytes.store(0, Ordering::SeqCst);
     state.raw_bytes.store(0, Ordering::SeqCst);
     state.encoded_sample_count.store(0, Ordering::SeqCst);
-    state.use_codec.store(use_codec, Ordering::SeqCst);
-    state.sample_buffer.lock().map_err(|e| e.to_string())?.clear();
+    *state.codec.lock().map_err(|e| e.to_string())? = codec;
+    let mut drain = vec![0i16; RING_CAP];
+    while state.ring.pop_into(&mut drain) > 0 {}
 
+    // Find device
     let host = get_audio_host();
-    let devices = host
+    let device = host
         .input_devices()
-        .map_err(|e| format!("Failed to access input devices: {}", e))?;
+        .map_err(|e| format!("Devices: {e}"))?
+        .find(|d| d.name().map_or(false, |n| n == device_name))
+        .or_else(|| host.default_input_device())
+        .ok_or("Device not found")?;
 
-    let mut chosen_device = None;
-    for device in devices {
-        if let Ok(name) = device.name() {
-            if name == device_name {
-                chosen_device = Some(device);
-                break;
-            }
-        }
-    }
-
-    let device = match chosen_device {
-        Some(d) => d,
-        None => host
-            .default_input_device()
-            .ok_or_else(|| "Requested device not found and no default available".to_string())?,
-    };
-
-    let supported_config = device
+    let sup = device
         .default_input_config()
-        .map_err(|e| format!("Failed to get device input config: {}", e))?;
+        .map_err(|e| format!("Config: {e}"))?;
+    let sfmt = sup.sample_format();
+    let cfg = sup.config();
+    let rate = cfg.sample_rate.0 as usize;
+    let ch = cfg.channels as usize;
 
-    let sample_format = supported_config.sample_format();
-    let config = supported_config.config();
-    let sample_rate_val = config.sample_rate.0;
-
-    // Cache audio config for FLAC encoding
-    {
-        let mut ac = state.audio_config.lock().map_err(|e| e.to_string())?;
-        *ac = Some(AudioConfig {
-            channels: config.channels,
-            sample_rate: sample_rate_val,
-        });
-    }
-
-    if use_codec {
-        // ── FLAC mode: spawn background incremental encoder thread ──────
-        let channels = config.channels as usize;
-        let sample_rate = sample_rate_val as usize;
-        let block_size = FLAC_BLOCK_SIZE;
-
-        // Build the encoder config and StreamInfo upfront,
-        // setting valid block sizes so strict decoders don't reject the file.
-        let flac_config = flacenc::config::Encoder::default()
-            .into_verified()
-            .map_err(|e| format!("FLAC config error: {e:?}"))?;
-        let mut flac_stream_info = flacenc::component::StreamInfo::new(sample_rate, channels, 16)
-            .map_err(|e| format!("StreamInfo error: {e:?}"))?;
-        flac_stream_info
-            .set_block_sizes(block_size, block_size)
-            .map_err(|e| format!("set_block_sizes error: {e:?}"))?;
-
-        // Write the FLAC header to the file (with placeholder total_samples=0)
-        {
-            let header_stream = flacenc::component::Stream::with_stream_info(
-                flac_stream_info.clone(),
-            );
-            let mut sink = ByteSink::new();
-            header_stream.write(&mut sink).ok();
+    match codec {
+        Codec::Wav => {
+            let file =
+                File::create(&export_path).map_err(|e| format!("File: {e}"))?;
+            let w = WavWriter::new(BufWriter::new(file), hound::WavSpec {
+                channels: cfg.channels,
+                sample_rate: rate as u32,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            })
+            .map_err(|e| format!("WAV: {e}"))?;
+            state.writer.lock().map_err(|e| e.to_string())?.replace(w);
+        }
+        Codec::Flac => {
+            let blk = FLAC_BLOCK;
+            let mut enc = FlacEnc::new(ch, rate, blk)?;
+            let hdr = enc.header(0).to_vec();
             File::create(&export_path)
-                .and_then(|mut f| f.write_all(sink.as_slice()))
-                .map_err(|e| format!("Failed to write FLAC header: {e}"))?;
+                .and_then(|mut f| f.write_all(&hdr))
+                .map_err(|e| format!("FLAC hdr: {e}"))?;
+
+            let ring = Arc::clone(&state.ring);
+            let eb = Arc::clone(&state.encoded_bytes);
+            let esc = Arc::clone(&state.encoded_sample_count);
+            let sf = Arc::clone(&state.stop_flag);
+            let ip = Arc::clone(&state.is_paused);
+            let path = export_path.clone();
+
+            let h = thread::spawn(move || {
+                flac_consumer(enc, ring, eb, esc, sf, ip, &path, ch, rate, blk);
+            });
+            state.bg_thread.lock().map_err(|e| e.to_string())?.replace(h);
         }
-
-        {
-            let mut path_guard = state.flac_export_path.lock().map_err(|e| e.to_string())?;
-            *path_guard = Some(export_path.clone());
-        }
-
-        let sample_buffer = Arc::clone(&state.sample_buffer);
-        let encoded_bytes = Arc::clone(&state.encoded_bytes);
-        let encoded_sample_count = Arc::clone(&state.encoded_sample_count);
-        let flac_export_path = Arc::clone(&state.flac_export_path);
-        let stop_flag = Arc::clone(&state.flac_stop_flag);
-        let is_paused = Arc::clone(&state.is_paused);
-
-        let handle = thread::spawn(move || {
-            // Open file in append mode for writing frames
-            let mut file = match flac_export_path.lock()
-                .ok()
-                .and_then(|g| g.clone())
-                .and_then(|path| File::options().append(true).open(&path).ok())
-            {
-                Some(f) => f,
-                None => return,
-            };
-
-            // Seek past the header we wrote earlier
-            // (header is already on disk; we'll append frames after it)
-            if file.seek(SeekFrom::End(0)).is_err() {
-                return;
+        Codec::Opus => {
+            if ![8000, 12000, 16000, 24000, 48000].contains(&rate) {
+                return Err(format!(
+                    "Opus requires 8/12/16/24/48 kHz sample rate, got {rate} Hz"
+                ));
             }
+            let enc = OpusEnc::new(ch, rate)?;
 
-            let mut frame_number: usize = 0;
+            let mut file =
+                File::create(&export_path).map_err(|e| format!("File: {e}"))?;
+            let mut ow = OggWriter::new(file);
+            ow.write_page(&enc.opus_head(), 0)
+                .map_err(|e| format!("Ogg head: {e}"))?;
+            ow.write_page(&OpusEnc::opus_tags(), 0)
+                .map_err(|e| format!("Ogg tags: {e}"))?;
+            let file = ow.into_inner();
 
-            loop {
-                thread::sleep(Duration::from_millis(500));
+            let ring = Arc::clone(&state.ring);
+            let eb = Arc::clone(&state.encoded_bytes);
+            let esc = Arc::clone(&state.encoded_sample_count);
+            let sf = Arc::clone(&state.stop_flag);
+            let ip = Arc::clone(&state.is_paused);
 
-                if stop_flag.load(Ordering::Relaxed) {
-                    break;
-                }
-
-                if is_paused.load(Ordering::Relaxed) {
-                    continue;
-                }
-
-                // ── Snap new samples out of the buffer quickly, then
-                // release the lock before CPU-heavy FLAC encoding.
-                // Holding the lock during encoding starves the audio
-                // callback and causes dropped samples (audible cuts).
-                let new_samples: Vec<i16> = {
-                    let buf = match sample_buffer.lock() {
-                        Ok(b) => b,
-                        Err(_) => continue,
-                    };
-                    let start = encoded_sample_count.load(Ordering::Relaxed) as usize;
-                    if start >= buf.len() {
-                        Vec::new()
-                    } else {
-                        buf[start..].to_vec()
-                    }
-                }; // lock released here
-
-                if new_samples.is_empty() {
-                    continue;
-                }
-
-                let chunk_samples = block_size * channels;
-                let mut offset = 0usize;
-
-                while offset + chunk_samples <= new_samples.len() {
-                    let chunk = &new_samples[offset..offset + chunk_samples];
-                    let frame_bytes = match encode_samples_to_flac_frame(
-                        chunk,
-                        channels,
-                        sample_rate,
-                        block_size,
-                        frame_number,
-                        &flac_config,
-                        &flac_stream_info,
-                    ) {
-                        Ok(b) => b,
-                        Err(_) => break,
-                    };
-
-                    if file.write_all(&frame_bytes).is_err() {
-                        break;
-                    }
-                    let _ = file.flush();
-
-                    encoded_bytes.fetch_add(frame_bytes.len() as u64, Ordering::Relaxed);
-                    encoded_sample_count.fetch_add(chunk_samples as u64, Ordering::Relaxed);
-                    frame_number += 1;
-                    offset += chunk_samples;
-                }
-            }
-
-            // ── Final encode of remaining samples ──────────────────
-            let remaining: Vec<i16> = {
-                let buf = match sample_buffer.lock() {
-                    Ok(b) => b,
-                    Err(_) => return,
-                };
-                let start = encoded_sample_count.load(Ordering::Relaxed) as usize;
-                if start >= buf.len() {
-                    Vec::new()
-                } else {
-                    buf[start..].to_vec()
-                }
-            };
-
-            if !remaining.is_empty() {
-                if let Ok(frame_bytes) = encode_samples_to_flac_frame(
-                    &remaining,
-                    channels,
-                    sample_rate,
-                    remaining.len() / channels,
-                    frame_number,
-                    &flac_config,
-                    &flac_stream_info,
-                ) {
-                    if file.write_all(&frame_bytes).is_ok() {
-                        let _ = file.flush();
-                        encoded_bytes.fetch_add(frame_bytes.len() as u64, Ordering::Relaxed);
-                        encoded_sample_count.fetch_add(remaining.len() as u64, Ordering::Relaxed);
-                    }
-                }
-            }
-
-            // ── Patch the STREAMINFO header with final total_samples ──
-            let total_samples = encoded_sample_count.load(Ordering::Relaxed) as usize / channels;
-
-            let mut final_info = flac_stream_info.clone();
-            final_info.set_total_samples(total_samples);
-            // Re-assert valid block sizes so strict decoders see min <= max.
-            // The original flac_stream_info already had set_block_sizes called,
-            // but cloning preserves those values.
-            let _ = final_info.set_block_sizes(block_size, block_size);
-
-            let final_stream = flacenc::component::Stream::with_stream_info(final_info);
-            let mut sink = ByteSink::new();
-            final_stream.write(&mut sink).ok();
-
-            if file.seek(SeekFrom::Start(0)).is_ok() {
-                let _ = file.write_all(sink.as_slice());
-                let _ = file.flush();
-            }
-
-            // Final encoded_bytes is the total file size
-            if let Ok(metadata) = file.metadata() {
-                encoded_bytes.store(metadata.len(), Ordering::Relaxed);
-            }
-        });
-
-        if let Ok(mut h) = state.flac_thread.lock() {
-            *h = Some(handle);
-        }
-    } else {
-        // ── Raw WAV mode ──────────────────────────────────────────────
-        let file = File::create(&export_path)
-            .map_err(|e| format!("Failed to create file: {}", e))?;
-        let buf_writer = BufWriter::new(file);
-
-        let spec = hound::WavSpec {
-            channels: config.channels,
-            sample_rate: sample_rate_val,
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
-        };
-
-        let writer = WavWriter::new(buf_writer, spec)
-            .map_err(|e| format!("Failed to initialize WAV writer: {}", e))?;
-
-        if let Ok(mut guard) = state.writer.lock() {
-            *guard = Some(writer);
+            let h = thread::spawn(move || {
+                opus_consumer(enc, file, ring, eb, esc, sf, ip);
+            });
+            state.bg_thread.lock().map_err(|e| e.to_string())?.replace(h);
         }
     }
 
-    let writer_callback_clone = Arc::clone(&state.writer);
-    let is_paused_clone = Arc::clone(&state.is_paused);
-    let encoded_bytes_clone = Arc::clone(&state.encoded_bytes);
-    let raw_bytes_clone = Arc::clone(&state.raw_bytes);
-    let sample_buffer_clone = Arc::clone(&state.sample_buffer);
-    let use_codec_clone = Arc::clone(&state.use_codec);
+    // ── Audio callback ─────────────────────────────────────
+    let ring = Arc::clone(&state.ring);
+    let ip = Arc::clone(&state.is_paused);
+    let rb = Arc::clone(&state.raw_bytes);
+    let ccodec = *state.codec.lock().map_err(|e| e.to_string())?;
+    let writer = Arc::clone(&state.writer);
+    let eb = Arc::clone(&state.encoded_bytes);
 
-    let process_samples = move |data: &[i16]| {
-        if is_paused_clone.load(Ordering::Relaxed) {
+    let on_i16 = move |data: &[i16]| {
+        if ip.load(Ordering::Relaxed) {
             return;
         }
-
-        let sample_count = data.len() as u64;
-        raw_bytes_clone.fetch_add(sample_count * 2, Ordering::Relaxed);
-
-        let using_codec = use_codec_clone.load(Ordering::Relaxed);
-
-        if using_codec {
-            // FLAC mode: buffer samples; background thread encodes periodically
-            if let Ok(mut buf) = sample_buffer_clone.lock() {
-                buf.extend_from_slice(data);
-            }
-        } else {
-            // WAV mode: write samples directly
-            encoded_bytes_clone.fetch_add(sample_count * 2, Ordering::Relaxed);
-            if let Ok(mut guard) = writer_callback_clone.lock() {
-                if let Some(ref mut wav_writer) = *guard {
-                    for &sample in data {
-                        let _ = wav_writer.write_sample(sample);
+        rb.fetch_add(data.len() as u64 * 2, Ordering::Relaxed);
+        match ccodec {
+            Codec::Wav => {
+                eb.fetch_add(data.len() as u64 * 2, Ordering::Relaxed);
+                if let Ok(mut w) = writer.lock() {
+                    if let Some(ref mut wav) = *w {
+                        for &s in data {
+                            let _ = wav.write_sample(s);
+                        }
                     }
                 }
+            }
+            _ => {
+                ring.push(data);
             }
         }
     };
 
-    let callback_func = process_samples.clone();
-    let i16_callback = move |data: &[i16], _: &cpal::InputCallbackInfo| {
-        callback_func(data);
-    };
+    let on_i16_cb = move |data: &[i16], _: &_| on_i16(data);
 
-    let stream = match sample_format {
+    let scratch2 = Arc::clone(&state.scratch);
+    let ip2 = Arc::clone(&state.is_paused);
+    let rb2 = Arc::clone(&state.raw_bytes);
+    let ring2 = Arc::clone(&state.ring);
+
+    let stream: cpal::Stream = match sfmt {
         cpal::SampleFormat::I16 => device.build_input_stream(
-            &config, i16_callback,
-            move |err| { eprintln!("Stream error: {}", err); },
+            &cfg,
+            on_i16_cb,
+            |e| eprintln!("Stream: {e}"),
             None,
         ),
         cpal::SampleFormat::I32 => device.build_input_stream(
-            &config,
-            move |data: &[i32], _: &cpal::InputCallbackInfo| {
-                let i16_buffer: Vec<i16> = data.iter().map(|&s| i16::from_sample(s)).collect();
-                process_samples(&i16_buffer);
+            &cfg,
+            move |d: &[i32], _: &_| {
+                if ip2.load(Ordering::Relaxed) {
+                    return;
+                }
+                rb2.fetch_add(d.len() as u64 * 4, Ordering::Relaxed);
+                let mut scr = scratch2.lock().unwrap();
+                let n = d.len();
+                if scr.len() < n {
+                    scr.resize(n, 0i16);
+                }
+                for (dst, s) in scr.iter_mut().zip(d) {
+                    *dst = i16::from_sample(*s);
+                }
+                ring2.push(&scr[..n]);
             },
-            move |err| { eprintln!("Stream error: {}", err); },
+            |e| eprintln!("Stream: {e}"),
             None,
         ),
         cpal::SampleFormat::F32 => device.build_input_stream(
-            &config,
-            move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                let i16_buffer: Vec<i16> = data.iter().map(|&s| i16::from_sample(s)).collect();
-                process_samples(&i16_buffer);
+            &cfg,
+            move |d: &[f32], _: &_| {
+                if ip2.load(Ordering::Relaxed) {
+                    return;
+                }
+                rb2.fetch_add(d.len() as u64 * 4, Ordering::Relaxed);
+                let mut scr = scratch2.lock().unwrap();
+                let n = d.len();
+                if scr.len() < n {
+                    scr.resize(n, 0i16);
+                }
+                for (dst, s) in scr.iter_mut().zip(d) {
+                    *dst = i16::from_sample(*s);
+                }
+                ring2.push(&scr[..n]);
             },
-            move |err| { eprintln!("Stream error: {}", err); },
+            |e| eprintln!("Stream: {e}"),
             None,
         ),
-        _ => return Err("Unsupported hardware audio data layout sample format.".to_string()),
-    }.map_err(|e| format!("Failed to build input stream: {}", e))?;
-
-    stream.play().map_err(|e| format!("Failed to start audio stream: {}", e))?;
-
-    if let Ok(mut s) = state.stream.lock() {
-        *s = Some(stream);
+        _ => return Err("Unsupported sample format".into()),
     }
+    .map_err(|e| format!("Build stream: {e}"))?;
 
+    stream
+        .play()
+        .map_err(|e| format!("Stream play: {e}"))?;
+    state
+        .stream
+        .lock()
+        .map_err(|e| e.to_string())?
+        .replace(stream);
     Ok(())
 }
 
 #[tauri::command]
 fn toggle_pause(state: tauri::State<'_, AudioRecorderState>) -> Result<bool, String> {
-    let current = state.is_paused.load(Ordering::SeqCst);
-    let new_state = !current;
-    state.is_paused.store(new_state, Ordering::SeqCst);
-    Ok(new_state)
+    let cur = state.is_paused.load(Ordering::SeqCst);
+    state.is_paused.store(!cur, Ordering::SeqCst);
+    Ok(!cur)
 }
 
 #[tauri::command]
@@ -479,32 +661,21 @@ fn stop_recording(
     state: tauri::State<'_, AudioRecorderState>,
     _export_path: String,
 ) -> Result<(), String> {
-    // Drop the audio stream
-    if let Ok(mut s) = state.stream.lock() {
-        *s = None;
-    }
-
-    let using_codec = state.use_codec.load(Ordering::SeqCst);
-
-    if using_codec {
-        // ── FLAC mode: signal the background thread to stop ────────────
-        state.flac_stop_flag.store(true, Ordering::SeqCst);
-
-        if let Ok(mut h) = state.flac_thread.lock() {
-            if let Some(handle) = h.take() {
-                let _ = handle.join();
+    state.stream.lock().map_err(|e| e.to_string())?.take();
+    let c = *state.codec.lock().map_err(|e| e.to_string())?;
+    match c {
+        Codec::Wav => {
+            if let Some(wav) = state.writer.lock().map_err(|e| e.to_string())?.take() {
+                wav.finalize().map_err(|e| format!("WAV: {e}"))?;
             }
         }
-        // encoded_bytes was already set by the bg thread after header patch.
-    } else {
-        // ── WAV mode: finalize hound writer ───────────────────────────
-        if let Ok(mut w) = state.writer.lock() {
-            if let Some(wav_writer) = w.take() {
-                wav_writer.finalize().map_err(|e| format!("Failed to finalize WAV file: {}", e))?;
+        _ => {
+            state.stop_flag.store(true, Ordering::SeqCst);
+            if let Some(h) = state.bg_thread.lock().map_err(|e| e.to_string())?.take() {
+                let _ = h.join();
             }
         }
     }
-
     Ok(())
 }
 
@@ -512,38 +683,196 @@ fn stop_recording(
 fn get_file_sizes(
     state: tauri::State<'_, AudioRecorderState>,
 ) -> Result<FileSizesResponse, String> {
-    let encoded = state.encoded_bytes.load(Ordering::Relaxed);
+    let enc = state.encoded_bytes.load(Ordering::Relaxed);
     let raw = state.raw_bytes.load(Ordering::Relaxed);
-    let using_codec = state.use_codec.load(Ordering::Relaxed);
-
-    // WAV mode: encoded_bytes mirrors raw PCM in real-time.
-    // FLAC mode: encoded_bytes gets updated by the background thread
-    // every ~500ms with the actual compressed file size.
-    let encoding_complete = !using_codec || encoded > 0;
-
+    let c = *state.codec.lock().unwrap();
     Ok(FileSizesResponse {
-        encoded_bytes: encoded,
+        encoded_bytes: enc,
         raw_bytes: raw,
-        encoding_complete,
+        encoding_complete: matches!(c, Codec::Wav) || enc > 0,
     })
 }
+
+// ── FLAC consumer ───────────────────────────────────────────
+
+fn flac_consumer(
+    mut enc: FlacEnc,
+    ring: Arc<Ring>,
+    encoded_bytes: Arc<AtomicU64>,
+    encoded_sample_count: Arc<AtomicU64>,
+    stop_flag: Arc<AtomicBool>,
+    is_paused: Arc<AtomicBool>,
+    path: &str,
+    ch: usize,
+    rate: usize,
+    blk: usize,
+) {
+    let mut file = match File::options().write(true).open(path) {
+        Ok(f) => f,
+        Err(_) => return,
+    };
+    file.seek(SeekFrom::End(0)).ok();
+
+    let chunk_n = blk * ch;
+    let mut snap = Vec::<i16>::with_capacity(rate * ch / 2);
+    let mut tmp = vec![0i16; RING_CAP];
+    let mut fnum: usize = 0;
+
+    loop {
+        if stop_flag.load(Ordering::Relaxed) && ring.available() == 0 {
+            break;
+        }
+        if is_paused.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(20));
+            continue;
+        }
+
+        let n = ring.pop_into(&mut tmp);
+        if n == 0 {
+            thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+
+        let off = snap.len();
+        if snap.len() < off + n {
+            snap.resize(off + n, 0i16);
+        }
+        snap[off..off + n].copy_from_slice(&tmp[..n]);
+
+        let mut pos = 0;
+        while pos + chunk_n <= snap.len() {
+            let fb = match enc.encode(&snap[pos..pos + chunk_n], fnum) {
+                Ok(b) => b,
+                Err(_) => break,
+            };
+            let _ = file.write_all(fb);
+            encoded_bytes.fetch_add(fb.len() as u64, Ordering::Relaxed);
+            encoded_sample_count.fetch_add(chunk_n as u64, Ordering::Relaxed);
+            pos += chunk_n;
+            fnum += 1;
+        }
+        if pos > 0 {
+            let keep = snap.len() - pos;
+            snap.copy_within(pos.., 0);
+            snap.truncate(keep);
+        }
+    }
+
+    // Final partial frame
+    if snap.len() >= ch && snap.len() / ch >= 16 {
+        let used = (snap.len() / ch) * ch;
+        if let Ok(fb) = enc.encode(&snap[..used], fnum) {
+            let _ = file.write_all(fb);
+            encoded_bytes.fetch_add(fb.len() as u64, Ordering::Relaxed);
+            encoded_sample_count.fetch_add(used as u64, Ordering::Relaxed);
+        }
+    }
+
+    let total = encoded_sample_count.load(Ordering::Relaxed) as usize / ch;
+    let hdr = enc.header(total).to_vec();
+    file.seek(SeekFrom::Start(0)).ok();
+    let _ = file.write_all(&hdr);
+    let _ = file.flush();
+    if let Ok(m) = file.metadata() {
+        encoded_bytes.store(m.len(), Ordering::Relaxed);
+    }
+}
+
+// ── Opus consumer ───────────────────────────────────────────
+
+fn opus_consumer(
+    mut enc: OpusEnc,
+    file: File,
+    ring: Arc<Ring>,
+    encoded_bytes: Arc<AtomicU64>,
+    encoded_sample_count: Arc<AtomicU64>,
+    stop_flag: Arc<AtomicBool>,
+    is_paused: Arc<AtomicBool>,
+) {
+    let mut ow = OggWriter::with_seq(file, 2);
+
+    let frame_n = enc.frame_samples * enc.in_ch;
+    let mut snap = Vec::<i16>::with_capacity(enc.rate * enc.in_ch / 2);
+    let mut tmp = vec![0i16; RING_CAP];
+
+    loop {
+        if stop_flag.load(Ordering::Relaxed) && ring.available() == 0 {
+            break;
+        }
+        if is_paused.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(20));
+            continue;
+        }
+
+        let n = ring.pop_into(&mut tmp);
+        if n == 0 {
+            thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+
+        let off = snap.len();
+        if off + n > snap.len() {
+            snap.resize(off + n, 0i16);
+        }
+        snap[off..off + n].copy_from_slice(&tmp[..n]);
+
+        let mut pos = 0;
+        while pos + frame_n <= snap.len() {
+            let post_granule = enc.granule() + enc.frame_samples as u64;
+            let pkt = match enc.encode(&snap[pos..pos + frame_n]) {
+                Ok(p) => p,
+                Err(_) => break,
+            };
+            if ow.write_page(pkt, post_granule).is_err() {
+                break;
+            }
+            encoded_bytes.fetch_add(pkt.len() as u64 + 30, Ordering::Relaxed);
+            encoded_sample_count.fetch_add(frame_n as u64, Ordering::Relaxed);
+            pos += frame_n;
+        }
+        if pos > 0 {
+            let keep = snap.len() - pos;
+            snap.copy_within(pos.., 0);
+            snap.truncate(keep);
+        }
+    }
+
+    // Final partial frame — pad to full Opus frame with silence
+    if snap.len() > 0 {
+        let real = snap.len();
+        if snap.len() < frame_n {
+            snap.resize(frame_n, 0i16);
+        }
+        let post_granule = enc.granule() + enc.frame_samples as u64;
+        if let Ok(pkt) = enc.encode(&snap[..frame_n]) {
+            let _ = ow.write_page(pkt, post_granule);
+            encoded_sample_count.fetch_add(real as u64, Ordering::Relaxed);
+        }
+    }
+
+    let file = ow.into_inner();
+    if let Ok(m) = file.metadata() {
+        encoded_bytes.store(m.len(), Ordering::Relaxed);
+    }
+}
+
+// ── Entry ───────────────────────────────────────────────────
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .manage(AudioRecorderState {
-            writer: Arc::new(Mutex::new(None)),
-            stream: Arc::new(Mutex::new(None)),
+            writer: Arc::new(std::sync::Mutex::new(None)),
+            stream: Arc::new(std::sync::Mutex::new(None)),
             is_paused: Arc::new(AtomicBool::new(false)),
             encoded_bytes: Arc::new(AtomicU64::new(0)),
             raw_bytes: Arc::new(AtomicU64::new(0)),
-            sample_buffer: Arc::new(Mutex::new(Vec::new())),
-            use_codec: Arc::new(AtomicBool::new(false)),
-            audio_config: Arc::new(Mutex::new(None)),
-            flac_export_path: Arc::new(Mutex::new(None)),
-            flac_stop_flag: Arc::new(AtomicBool::new(false)),
-            flac_thread: Arc::new(Mutex::new(None)),
+            ring: Arc::new(Ring::new(RING_CAP)),
+            codec: Arc::new(std::sync::Mutex::new(Codec::Flac)),
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            bg_thread: Arc::new(std::sync::Mutex::new(None)),
             encoded_sample_count: Arc::new(AtomicU64::new(0)),
+            scratch: Arc::new(std::sync::Mutex::new(Vec::with_capacity(4096))),
         })
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())

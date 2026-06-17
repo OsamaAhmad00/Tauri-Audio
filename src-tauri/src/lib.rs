@@ -1,14 +1,19 @@
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::Sample;
+use flacenc::bitsink::ByteSink;
 use flacenc::component::BitRepr;
 use flacenc::error::Verify;
+use flacenc::source::Fill;
 use hound::WavWriter;
+
+/// FLAC block size: number of per-channel samples per frame.
+const FLAC_BLOCK_SIZE: usize = 4096;
 
 struct AudioRecorderState {
     writer: Arc<Mutex<Option<WavWriter<BufWriter<File>>>>>,
@@ -30,6 +35,8 @@ struct AudioRecorderState {
     flac_stop_flag: Arc<AtomicBool>,
     /// Handle for the FLAC background encoder thread
     flac_thread: Arc<Mutex<Option<JoinHandle<()>>>>,
+    /// Number of interleaved samples already encoded to FLAC frames
+    encoded_sample_count: Arc<AtomicU64>,
 }
 
 #[derive(Clone, Copy)]
@@ -84,35 +91,36 @@ fn get_audio_devices() -> Result<AudioDevicesResponse, String> {
     })
 }
 
-/// Encode a buffer of i16 interleaved samples to a FLAC Vec<u8>.
-fn encode_flac_to_vec(
-    buffer: &[i16],
-    audio_config: &Arc<Mutex<Option<AudioConfig>>>,
+/// Encode a slice of i16 interleaved samples into a single FLAC Frame.
+/// Returns the frame's byte representation (header + subframes + CRC), NOT a
+/// full FLAC stream with STREAMINFO.
+fn encode_samples_to_flac_frame(
+    samples: &[i16],
+    channels: usize,
+    sample_rate: usize,
+    block_size: usize,
+    frame_number: usize,
+    flac_config: &flacenc::error::Verified<flacenc::config::Encoder>,
+    stream_info: &flacenc::component::StreamInfo,
 ) -> Result<Vec<u8>, String> {
-    let ac = audio_config.lock().map_err(|e| e.to_string())?;
-    let config = ac.ok_or("Audio config not available".to_string())?;
+    let samples_i32: Vec<i32> = samples.iter().map(|&s| s as i32).collect();
 
-    let samples_i32: Vec<i32> = buffer.iter().map(|&s| s as i32).collect();
+    let mut framebuf = flacenc::source::FrameBuf::with_size(channels, block_size)
+        .map_err(|e| format!("FrameBuf error: {e:?}"))?;
+    framebuf
+        .fill_interleaved(&samples_i32)
+        .map_err(|e| format!("FrameBuf fill error: {e:?}"))?;
 
-    let flac_config = flacenc::config::Encoder::default()
-        .into_verified()
-        .map_err(|e| format!("FLAC config error: {:?}", e))?;
+    let frame = flacenc::encode_fixed_size_frame(
+        flac_config,
+        &framebuf,
+        frame_number,
+        stream_info,
+    )
+    .map_err(|e| format!("Frame encoding failed: {e:?}"))?;
 
-    let source = flacenc::source::MemSource::from_samples(
-        &samples_i32,
-        config.channels as usize,
-        16,
-        config.sample_rate as usize,
-    );
-
-    let flac_stream = flacenc::encode_with_fixed_block_size(
-        &flac_config,
-        source,
-        4096,
-    ).map_err(|e| format!("FLAC encoding failed: {}", e))?;
-
-    let mut sink = flacenc::bitsink::ByteSink::new();
-    flac_stream.write(&mut sink).ok();
+    let mut sink = ByteSink::new();
+    frame.write(&mut sink).ok();
 
     Ok(sink.as_slice().to_vec())
 }
@@ -136,6 +144,7 @@ fn start_recording(
     state.is_paused.store(false, Ordering::SeqCst);
     state.encoded_bytes.store(0, Ordering::SeqCst);
     state.raw_bytes.store(0, Ordering::SeqCst);
+    state.encoded_sample_count.store(0, Ordering::SeqCst);
     state.use_codec.store(use_codec, Ordering::SeqCst);
     state.sample_buffer.lock().map_err(|e| e.to_string())?.clear();
 
@@ -179,7 +188,34 @@ fn start_recording(
     }
 
     if use_codec {
-        // ── FLAC mode: spawn background encoder thread ──────────────────
+        // ── FLAC mode: spawn background incremental encoder thread ──────
+        let channels = config.channels as usize;
+        let sample_rate = sample_rate_val as usize;
+        let block_size = FLAC_BLOCK_SIZE;
+
+        // Build the encoder config and StreamInfo upfront,
+        // setting valid block sizes so strict decoders don't reject the file.
+        let flac_config = flacenc::config::Encoder::default()
+            .into_verified()
+            .map_err(|e| format!("FLAC config error: {e:?}"))?;
+        let mut flac_stream_info = flacenc::component::StreamInfo::new(sample_rate, channels, 16)
+            .map_err(|e| format!("StreamInfo error: {e:?}"))?;
+        flac_stream_info
+            .set_block_sizes(block_size, block_size)
+            .map_err(|e| format!("set_block_sizes error: {e:?}"))?;
+
+        // Write the FLAC header to the file (with placeholder total_samples=0)
+        {
+            let header_stream = flacenc::component::Stream::with_stream_info(
+                flac_stream_info.clone(),
+            );
+            let mut sink = ByteSink::new();
+            header_stream.write(&mut sink).ok();
+            File::create(&export_path)
+                .and_then(|mut f| f.write_all(sink.as_slice()))
+                .map_err(|e| format!("Failed to write FLAC header: {e}"))?;
+        }
+
         {
             let mut path_guard = state.flac_export_path.lock().map_err(|e| e.to_string())?;
             *path_guard = Some(export_path.clone());
@@ -187,12 +223,30 @@ fn start_recording(
 
         let sample_buffer = Arc::clone(&state.sample_buffer);
         let encoded_bytes = Arc::clone(&state.encoded_bytes);
-        let audio_config = Arc::clone(&state.audio_config);
+        let encoded_sample_count = Arc::clone(&state.encoded_sample_count);
         let flac_export_path = Arc::clone(&state.flac_export_path);
         let stop_flag = Arc::clone(&state.flac_stop_flag);
         let is_paused = Arc::clone(&state.is_paused);
 
         let handle = thread::spawn(move || {
+            // Open file in append mode for writing frames
+            let mut file = match flac_export_path.lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .and_then(|path| File::options().append(true).open(&path).ok())
+            {
+                Some(f) => f,
+                None => return,
+            };
+
+            // Seek past the header we wrote earlier
+            // (header is already on disk; we'll append frames after it)
+            if file.seek(SeekFrom::End(0)).is_err() {
+                return;
+            }
+
+            let mut frame_number: usize = 0;
+
             loop {
                 thread::sleep(Duration::from_millis(500));
 
@@ -204,33 +258,111 @@ fn start_recording(
                     continue;
                 }
 
-                // Snapshot the buffer
-                let buffer_snapshot = match sample_buffer.lock() {
-                    Ok(buf) => {
-                        if buf.is_empty() {
-                            continue;
-                        }
-                        buf.clone()
+                // ── Snap new samples out of the buffer quickly, then
+                // release the lock before CPU-heavy FLAC encoding.
+                // Holding the lock during encoding starves the audio
+                // callback and causes dropped samples (audible cuts).
+                let new_samples: Vec<i16> = {
+                    let buf = match sample_buffer.lock() {
+                        Ok(b) => b,
+                        Err(_) => continue,
+                    };
+                    let start = encoded_sample_count.load(Ordering::Relaxed) as usize;
+                    if start >= buf.len() {
+                        Vec::new()
+                    } else {
+                        buf[start..].to_vec()
                     }
-                    Err(_) => continue,
-                };
+                }; // lock released here
 
-                // Encode to FLAC
-                let compressed = match encode_flac_to_vec(&buffer_snapshot, &audio_config) {
-                    Ok(data) => data,
-                    Err(_) => continue,
-                };
+                if new_samples.is_empty() {
+                    continue;
+                }
 
-                // Write to the export file
-                if let Ok(path_guard) = flac_export_path.lock() {
-                    if let Some(ref path) = *path_guard {
-                        if let Ok(mut file) = File::create(path) {
-                            if file.write_all(&compressed).is_ok() {
-                                encoded_bytes.store(compressed.len() as u64, Ordering::Relaxed);
-                            }
-                        }
+                let chunk_samples = block_size * channels;
+                let mut offset = 0usize;
+
+                while offset + chunk_samples <= new_samples.len() {
+                    let chunk = &new_samples[offset..offset + chunk_samples];
+                    let frame_bytes = match encode_samples_to_flac_frame(
+                        chunk,
+                        channels,
+                        sample_rate,
+                        block_size,
+                        frame_number,
+                        &flac_config,
+                        &flac_stream_info,
+                    ) {
+                        Ok(b) => b,
+                        Err(_) => break,
+                    };
+
+                    if file.write_all(&frame_bytes).is_err() {
+                        break;
+                    }
+                    let _ = file.flush();
+
+                    encoded_bytes.fetch_add(frame_bytes.len() as u64, Ordering::Relaxed);
+                    encoded_sample_count.fetch_add(chunk_samples as u64, Ordering::Relaxed);
+                    frame_number += 1;
+                    offset += chunk_samples;
+                }
+            }
+
+            // ── Final encode of remaining samples ──────────────────
+            let remaining: Vec<i16> = {
+                let buf = match sample_buffer.lock() {
+                    Ok(b) => b,
+                    Err(_) => return,
+                };
+                let start = encoded_sample_count.load(Ordering::Relaxed) as usize;
+                if start >= buf.len() {
+                    Vec::new()
+                } else {
+                    buf[start..].to_vec()
+                }
+            };
+
+            if !remaining.is_empty() {
+                if let Ok(frame_bytes) = encode_samples_to_flac_frame(
+                    &remaining,
+                    channels,
+                    sample_rate,
+                    remaining.len() / channels,
+                    frame_number,
+                    &flac_config,
+                    &flac_stream_info,
+                ) {
+                    if file.write_all(&frame_bytes).is_ok() {
+                        let _ = file.flush();
+                        encoded_bytes.fetch_add(frame_bytes.len() as u64, Ordering::Relaxed);
+                        encoded_sample_count.fetch_add(remaining.len() as u64, Ordering::Relaxed);
                     }
                 }
+            }
+
+            // ── Patch the STREAMINFO header with final total_samples ──
+            let total_samples = encoded_sample_count.load(Ordering::Relaxed) as usize / channels;
+
+            let mut final_info = flac_stream_info.clone();
+            final_info.set_total_samples(total_samples);
+            // Re-assert valid block sizes so strict decoders see min <= max.
+            // The original flac_stream_info already had set_block_sizes called,
+            // but cloning preserves those values.
+            let _ = final_info.set_block_sizes(block_size, block_size);
+
+            let final_stream = flacenc::component::Stream::with_stream_info(final_info);
+            let mut sink = ByteSink::new();
+            final_stream.write(&mut sink).ok();
+
+            if file.seek(SeekFrom::Start(0)).is_ok() {
+                let _ = file.write_all(sink.as_slice());
+                let _ = file.flush();
+            }
+
+            // Final encoded_bytes is the total file size
+            if let Ok(metadata) = file.metadata() {
+                encoded_bytes.store(metadata.len(), Ordering::Relaxed);
             }
         });
 
@@ -345,7 +477,7 @@ fn toggle_pause(state: tauri::State<'_, AudioRecorderState>) -> Result<bool, Str
 #[tauri::command]
 fn stop_recording(
     state: tauri::State<'_, AudioRecorderState>,
-    export_path: String,
+    _export_path: String,
 ) -> Result<(), String> {
     // Drop the audio stream
     if let Ok(mut s) = state.stream.lock() {
@@ -355,7 +487,7 @@ fn stop_recording(
     let using_codec = state.use_codec.load(Ordering::SeqCst);
 
     if using_codec {
-        // ── FLAC mode: stop background thread, do final encode + write ──
+        // ── FLAC mode: signal the background thread to stop ────────────
         state.flac_stop_flag.store(true, Ordering::SeqCst);
 
         if let Ok(mut h) = state.flac_thread.lock() {
@@ -363,18 +495,7 @@ fn stop_recording(
                 let _ = handle.join();
             }
         }
-
-        // Final encode of whatever remains in the buffer
-        let buffer = state.sample_buffer.lock().map_err(|e| e.to_string())?;
-        let encoded = encode_flac_to_vec(&buffer, &state.audio_config)?;
-
-        let mut file = File::create(&export_path)
-            .map_err(|e| format!("Failed to create FLAC file: {}", e))?;
-        file.write_all(&encoded)
-            .map_err(|e| format!("Failed to write FLAC data: {}", e))?;
-        file.flush().map_err(|e| format!("Failed to flush FLAC file: {}", e))?;
-
-        state.encoded_bytes.store(encoded.len() as u64, Ordering::SeqCst);
+        // encoded_bytes was already set by the bg thread after header patch.
     } else {
         // ── WAV mode: finalize hound writer ───────────────────────────
         if let Ok(mut w) = state.writer.lock() {
@@ -422,6 +543,7 @@ pub fn run() {
             flac_export_path: Arc::new(Mutex::new(None)),
             flac_stop_flag: Arc::new(AtomicBool::new(false)),
             flac_thread: Arc::new(Mutex::new(None)),
+            encoded_sample_count: Arc::new(AtomicU64::new(0)),
         })
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())

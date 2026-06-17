@@ -88,7 +88,7 @@ function startSizePolling() {
     } catch {
       // Silently ignore polling errors
     }
-  }, 200);
+  }, 20);
 }
 
 function stopSizePolling() {
